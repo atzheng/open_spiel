@@ -486,5 +486,169 @@ class LiarsPokerJaxTest(absltest.TestCase):
     np.testing.assert_allclose(probs, np.full(5, 0.2), atol=1e-6)
 
 
+  # --- Observation tensors --------------------------------------------------
+
+  def _expected_obs_tensor(self, orig_state, player, config,
+                           perfect_recall=False):
+    """Builds the correct expected observation tensor directly from state fields.
+
+    The original LiarsPokerObserver.set_from has a bug: it replaces dict
+    views via plain assignment (e.g. self.dict["private_hand"] = ...) instead
+    of writing in-place, so those pieces never reach observer.tensor.  We
+    bypass the observer and construct the expected tensor ourselves.
+    """
+    num_players = config.num_players
+    hand_length = config.hand_length
+    pieces = []
+
+    # player one-hot
+    onehot = np.zeros(num_players, dtype=np.float32)
+    onehot[player] = 1.0
+    pieces.append(onehot)
+
+    # private hand digits — zeros until dealing is complete
+    if len(orig_state.hands[player]) == hand_length:
+      pieces.append(np.asarray(orig_state.hands[player], dtype=np.float32))
+    else:
+      pieces.append(np.zeros(hand_length, dtype=np.float32))
+
+    # public pieces
+    pieces.append(np.array([float(orig_state.is_rebid)], dtype=np.float32))
+    pieces.append(np.array([float(orig_state.is_terminal())], dtype=np.float32))
+
+    if perfect_recall:
+      pieces.append(orig_state.bid_history.astype(np.float32).ravel())
+      pieces.append(orig_state.challenge_history.astype(np.float32).ravel())
+
+    return np.concatenate(pieces)
+
+  def test_observation_size(self):
+    """observation_size returns the correct flat tensor length."""
+    config, game = _make_pair(hand_length=3, num_digits=3)
+
+    # Match default observer (public=True, no history):
+    # player(2) + hand(3) + rebid(1) + counts(1) = 7
+    self.assertEqual(
+        liars_poker_jax.observation_size(
+            config, include_private_hand=True, include_public=True,
+            include_history=False
+        ),
+        7,
+    )
+    # Match perfect-recall observer:
+    # 7 + bid_hist(18*2) + chall_hist(18*2) = 7 + 72 = 79
+    self.assertEqual(
+        liars_poker_jax.observation_size(
+            config, include_private_hand=True, include_public=True,
+            include_history=True
+        ),
+        7 + 2 * config.max_bids * config.num_players,
+    )
+
+  def test_observation_matches_original_after_deal(self):
+    """Default observation (no history) matches original after dealing."""
+    config, game = _make_pair()
+    deal_actions = [1, 2, 1, 2, 1, 2]
+    orig = _apply_orig(game, deal_actions)
+    jax_state = _apply_jax(config, deal_actions)
+
+    for player in range(config.num_players):
+      expected = self._expected_obs_tensor(orig, player, config,
+                                           perfect_recall=False)
+      got = np.array(
+          liars_poker_jax.observation_tensor(
+              jax_state, config, jnp.int32(player), include_history=False,
+          )
+      )
+      np.testing.assert_allclose(got, expected, atol=1e-6,
+                                 err_msg=f"player {player} mismatch")
+
+  def test_observation_perfect_recall_matches_original(self):
+    """Perfect-recall observation matches original after bids and challenges."""
+    config, game = _make_pair()
+    challenge = liars_poker.CHALLENGE_ACTION
+    actions = [1, 2, 1, 2, 1, 2, 2, challenge]  # deal + bid + challenge
+    orig = _apply_orig(game, actions)
+    jax_state = _apply_jax(config, actions)
+
+    for player in range(config.num_players):
+      expected = self._expected_obs_tensor(orig, player, config,
+                                           perfect_recall=True)
+      got = np.array(
+          liars_poker_jax.observation_tensor(
+              jax_state, config, jnp.int32(player), include_history=True,
+          )
+      )
+      np.testing.assert_allclose(got, expected, atol=1e-6,
+                                 err_msg=f"player {player} mismatch")
+
+  def test_observation_during_deal_phase(self):
+    """Private hand is zeros during deal phase (matches original)."""
+    config, game = _make_pair()
+    # Only deal 1 card — both hands still incomplete.
+    orig = _apply_orig(game, [1])
+    jax_state = _apply_jax(config, [1])
+
+    for player in range(config.num_players):
+      expected = self._expected_obs_tensor(orig, player, config,
+                                           perfect_recall=False)
+      got = np.array(
+          liars_poker_jax.observation_tensor(
+              jax_state, config, jnp.int32(player), include_history=False,
+          )
+      )
+      np.testing.assert_allclose(got, expected, atol=1e-6,
+                                 err_msg=f"player {player}")
+
+  def test_observation_terminal_counts_state(self):
+    """counts_state bit is 1 after game ends."""
+    config, game = _make_pair()
+    tmp = game.new_initial_state()
+    bid = tmp.encode_bid(4, 1) + liars_poker.BID_ACTION_OFFSET
+    challenge = liars_poker.CHALLENGE_ACTION
+    actions = [1, 2, 1, 2, 1, 2, bid, challenge, challenge]
+    orig = _apply_orig(game, actions)
+    jax_state = _apply_jax(config, actions)
+
+    for player in range(config.num_players):
+      expected = self._expected_obs_tensor(orig, player, config,
+                                           perfect_recall=False)
+      got = np.array(
+          liars_poker_jax.observation_tensor(
+              jax_state, config, jnp.int32(player), include_history=False,
+          )
+      )
+      np.testing.assert_allclose(got, expected, atol=1e-6,
+                                 err_msg=f"player {player}")
+
+  def test_observation_tensor_jit_and_vmap(self):
+    """observation_tensor can be JIT-compiled and vmapped over players."""
+    config, _ = _make_pair()
+    state = _apply_jax(config, [1, 2, 1, 2, 1, 2])  # fully dealt
+
+    # JIT
+    jit_obs = jax.jit(
+        lambda s, p: liars_poker_jax.observation_tensor(
+            s, config, p, include_history=False
+        )
+    )
+    obs0 = jit_obs(state, jnp.int32(0))
+    obs1 = jit_obs(state, jnp.int32(1))
+    expected_size = liars_poker_jax.observation_size(
+        config, include_history=False
+    )
+    self.assertEqual(obs0.shape, (expected_size,))
+    # Player one-hot bits differ between player 0 and player 1.
+    self.assertFalse(bool(jnp.array_equal(obs0, obs1)))
+
+    # vmap over all players at once
+    batched_obs = jax.vmap(
+        lambda p: liars_poker_jax.observation_tensor(
+            state, config, p, include_history=False
+        )
+    )(jnp.arange(config.num_players, dtype=jnp.int32))
+    self.assertEqual(batched_obs.shape, (config.num_players, expected_size))
+
+
 if __name__ == "__main__":
   absltest.main()

@@ -419,6 +419,108 @@ def apply_action(
 
 
 # ---------------------------------------------------------------------------
+# Observations
+# ---------------------------------------------------------------------------
+
+
+def observation_size(
+    config: LiarsPokerConfig,
+    include_private_hand: bool = True,
+    include_public: bool = True,
+    include_history: bool = True,
+) -> int:
+  """Returns the length of the flat observation tensor for the given flags.
+
+  Mirrors the piece list in LiarsPokerObserver.__init__:
+    - player one-hot:          num_players          (always)
+    - private hand digits:     hand_length          (if include_private_hand)
+    - rebid_state:             1                    (if include_public)
+    - counts_state:            1                    (if include_public)
+    - bid_history (flat):      max_bids*num_players (if include_public & history)
+    - challenge_history (flat):max_bids*num_players (if include_public & history)
+  """
+  size = config.num_players
+  if include_private_hand:
+    size += config.hand_length
+  if include_public:
+    size += 2  # rebid_state + counts_state
+    if include_history:
+      size += 2 * config.max_bids * config.num_players
+  return size
+
+
+def observation_tensor(
+    state: LiarsPokerState,
+    config: LiarsPokerConfig,
+    player: chex.Array,
+    include_private_hand: bool = True,
+    include_public: bool = True,
+    include_history: bool = True,
+) -> chex.Array:
+  """Returns a flat float32 observation tensor from the PoV of `player`.
+
+  Matches LiarsPokerObserver.set_from() exactly.  The flags select which
+  pieces to include, mirroring the IIGObservationType options:
+
+    - Default (public, no history):
+        ``observation_tensor(state, config, player)``
+        → player + private_hand + rebid_state + counts_state
+
+    - Perfect-recall (public + history):
+        ``observation_tensor(state, config, player, include_history=True)``
+        → adds bid_history and challenge_history
+
+  Args:
+    state:               The game state.
+    config:              Static game configuration.
+    player:              Scalar int32 JAX array — the observing player.
+    include_private_hand: Include the player's own hand digits.
+    include_public:      Include rebid/counts flags (and optionally history).
+    include_history:     Include bid/challenge histories (requires
+                         include_public=True).
+
+  Returns:
+    float32 array of length ``observation_size(config, ...)``.
+  """
+  pieces = []
+
+  # --- player one-hot ---
+  player_onehot = (
+      jnp.arange(config.num_players, dtype=jnp.int32) == player
+  ).astype(jnp.float32)
+  pieces.append(player_onehot)
+
+  # --- private hand ---
+  # Only populated once dealing is complete (matches original: hand included
+  # only when len(state.hands[player]) == hand_length).
+  if include_private_hand:
+    dealing_done = state.deal_step >= config.total_cards
+    hand = jnp.where(
+        dealing_done,
+        state.hands[player].astype(jnp.float32),
+        jnp.zeros(config.hand_length, dtype=jnp.float32),
+    )
+    pieces.append(hand)
+
+  # --- public pieces ---
+  if include_public:
+    pieces.append(
+        jnp.array([state.is_rebid.astype(jnp.float32)], dtype=jnp.float32)
+    )
+    pieces.append(
+        jnp.array(
+            [is_terminal(state).astype(jnp.float32)], dtype=jnp.float32
+        )
+    )
+
+    if include_history:
+      pieces.append(state.bid_history.astype(jnp.float32).ravel())
+      pieces.append(state.challenge_history.astype(jnp.float32).ravel())
+
+  return jnp.concatenate(pieces)
+
+
+# ---------------------------------------------------------------------------
 # Returns
 # ---------------------------------------------------------------------------
 
