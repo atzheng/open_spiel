@@ -51,6 +51,17 @@ def _apply_orig(game, actions):
   return state
 
 
+def _jax_deal(orig_deal_actions):
+  """Convert original-Python chance actions (face values) to JAX action indices.
+
+  Original Python's chance_outcomes() returns face values (e.g. [1,2,3] for a
+  3-digit deck). JAX uses 0-indexed actions; after the fix, JAX stores action+1,
+  so action k stores face value k+1. To get the same stored face value as
+  original Python, pass face_value - 1 as the JAX action.
+  """
+  return [a - 1 for a in orig_deal_actions]
+
+
 def _make_pair(num_players=2, hand_length=3, num_digits=3):
   config = liars_poker_jax.LiarsPokerConfig(
       num_players=num_players,
@@ -102,8 +113,8 @@ class LiarsPokerJaxTest(absltest.TestCase):
   def test_deal_phase_populates_hands_correctly(self):
     """Cards are distributed to players in round-robin order."""
     config, _ = _make_pair(num_players=2, hand_length=3)
-    # Deal alternating 1s and 2s: player 0 gets [1,1,1], player 1 gets [2,2,2]
-    deal_actions = [1, 2, 1, 2, 1, 2]
+    # JAX action k stores face value k+1; use action 0→face 1, action 1→face 2.
+    deal_actions = _jax_deal([1, 2, 1, 2, 1, 2])  # [0, 1, 0, 1, 0, 1]
     state = _apply_jax(config, deal_actions)
 
     expected = np.array([[1, 1, 1], [2, 2, 2]], dtype=np.int32)
@@ -187,10 +198,11 @@ class LiarsPokerJaxTest(absltest.TestCase):
     # Bid "3 of 1" — exactly 3 ones exist, so bidder wins.
     bid_3_ones = tmp.encode_bid(3, 1) + liars_poker.BID_ACTION_OFFSET
     challenge = liars_poker.CHALLENGE_ACTION
-    actions = deal_actions + [bid_3_ones, challenge, challenge]
+    orig_actions = deal_actions + [bid_3_ones, challenge, challenge]
+    jax_actions = _jax_deal(deal_actions) + [bid_3_ones, challenge, challenge]
 
-    orig = _apply_orig(game, actions)
-    jax_state = _apply_jax(config, actions)
+    orig = _apply_orig(game, orig_actions)
+    jax_state = _apply_jax(config, jax_actions)
 
     self.assertTrue(bool(liars_poker_jax.is_terminal(jax_state)))
     self.assertEqual(orig.winner(), 0)
@@ -201,6 +213,35 @@ class LiarsPokerJaxTest(absltest.TestCase):
         orig.returns(),
     )
 
+  def test_bid_on_displayed_digit_matches_hand(self):
+    """Bidding on digit k should win when digit k exists in a hand.
+
+    Regression for the bug where stored hand digits (0..num_digits-1) were
+    compared against bid_numbers (1..num_digits), making every bid resolve
+    against the wrong digit.
+
+    Fix: chance dealing stores action + 1, so stored digits are 1..num_digits
+    and match bid_number directly.
+
+    Scenario: P0 receives digit 2 (chance action 1 → stored 1+1=2).
+    P1 bids "1×2" (action 2, bid_id=1, number=2). After both challenge,
+    resolution checks stored == 2; P0 has it → P1 wins.
+    """
+    config = liars_poker_jax.LiarsPokerConfig(
+        num_players=2, hand_length=1, num_digits=10
+    )
+    challenge = liars_poker_jax.CHALLENGE_ACTION
+    state = _apply_jax(config, [
+        1, 0,         # deal: P0=stored 2 (action 1+1), P1=stored 1 (action 0+1)
+        1,            # P0 bids action 1  ("1×1", number=1)
+        2,            # P1 bids action 2  ("1×2", number=2) — P0 holds digit 2
+        challenge,    # P0 challenges
+        challenge,    # P1 challenges -> resolve on P1's bid
+    ])
+    # stored==2: P0 has it (1 match >= count 1) -> P1 (bidder) wins.
+    self.assertEqual(int(state.winner), 1)
+    self.assertEqual(int(state.loser), -1)
+
   # --- Rebid ----------------------------------------------------------------
 
   def test_rebid_matches_original(self):
@@ -210,10 +251,9 @@ class LiarsPokerJaxTest(absltest.TestCase):
     challenge = liars_poker.CHALLENGE_ACTION
     # Player 0 bids 2, player 1 challenges, player 0 rebids 3,
     # player 1 challenges again → game ends.
-    actions = deal_actions + [2, challenge, 3, challenge]
-
-    orig = _apply_orig(game, actions)
-    jax_state = _apply_jax(config, actions)
+    bid_actions = [2, challenge, 3, challenge]
+    orig = _apply_orig(game, deal_actions + bid_actions)
+    jax_state = _apply_jax(config, _jax_deal(deal_actions) + bid_actions)
 
     self.assertTrue(orig.is_terminal())
     self.assertTrue(bool(liars_poker_jax.is_terminal(jax_state)))
@@ -229,10 +269,9 @@ class LiarsPokerJaxTest(absltest.TestCase):
     challenge = liars_poker.CHALLENGE_ACTION
     # Player 0 bids 2, player 1 challenges, player 0 rebids 3,
     # player 1 bids 4 (new bid), player 0 challenges, player 1 challenges.
-    actions = deal_actions + [2, challenge, 3, 4, challenge, challenge]
-
-    orig = _apply_orig(game, actions)
-    jax_state = _apply_jax(config, actions)
+    bid_actions = [2, challenge, 3, 4, challenge, challenge]
+    orig = _apply_orig(game, deal_actions + bid_actions)
+    jax_state = _apply_jax(config, _jax_deal(deal_actions) + bid_actions)
 
     self.assertTrue(orig.is_terminal())
     self.assertTrue(bool(liars_poker_jax.is_terminal(jax_state)))
@@ -296,15 +335,19 @@ class LiarsPokerJaxTest(absltest.TestCase):
     for _ in range(300):  # well above max_game_length
       if orig.is_terminal():
         break
-      if orig.current_player() == pyspiel.PlayerId.CHANCE:
+      is_chance = orig.current_player() == pyspiel.PlayerId.CHANCE
+      if is_chance:
         outcomes, probs = zip(*orig.chance_outcomes())
         action = int(rng.choice(outcomes, p=probs))
       else:
         action = int(rng.choice(orig.legal_actions()))
 
       orig.apply_action(action)
+      # Original Python's chance actions are face values (1-indexed for this
+      # deck); JAX actions are 0-indexed (stores action+1 = face value).
+      jax_action = action - 1 if is_chance else action
       jax_state = liars_poker_jax.apply_action(
-          jax_state, config, jnp.int32(action)
+          jax_state, config, jnp.int32(jax_action)
       )
 
       # Compare histories and terminal flags after every step.
@@ -550,7 +593,7 @@ class LiarsPokerJaxTest(absltest.TestCase):
     config, game = _make_pair()
     deal_actions = [1, 2, 1, 2, 1, 2]
     orig = _apply_orig(game, deal_actions)
-    jax_state = _apply_jax(config, deal_actions)
+    jax_state = _apply_jax(config, _jax_deal(deal_actions))
 
     for player in range(config.num_players):
       expected = self._expected_obs_tensor(orig, player, config,
@@ -567,9 +610,10 @@ class LiarsPokerJaxTest(absltest.TestCase):
     """Perfect-recall observation matches original after bids and challenges."""
     config, game = _make_pair()
     challenge = liars_poker.CHALLENGE_ACTION
-    actions = [1, 2, 1, 2, 1, 2, 2, challenge]  # deal + bid + challenge
-    orig = _apply_orig(game, actions)
-    jax_state = _apply_jax(config, actions)
+    deal_actions = [1, 2, 1, 2, 1, 2]
+    bid_actions = [2, challenge]
+    orig = _apply_orig(game, deal_actions + bid_actions)
+    jax_state = _apply_jax(config, _jax_deal(deal_actions) + bid_actions)
 
     for player in range(config.num_players):
       expected = self._expected_obs_tensor(orig, player, config,
@@ -606,9 +650,10 @@ class LiarsPokerJaxTest(absltest.TestCase):
     tmp = game.new_initial_state()
     bid = tmp.encode_bid(4, 1) + liars_poker.BID_ACTION_OFFSET
     challenge = liars_poker.CHALLENGE_ACTION
-    actions = [1, 2, 1, 2, 1, 2, bid, challenge, challenge]
-    orig = _apply_orig(game, actions)
-    jax_state = _apply_jax(config, actions)
+    deal_actions = [1, 2, 1, 2, 1, 2]
+    bid_actions = [bid, challenge, challenge]
+    orig = _apply_orig(game, deal_actions + bid_actions)
+    jax_state = _apply_jax(config, _jax_deal(deal_actions) + bid_actions)
 
     for player in range(config.num_players):
       expected = self._expected_obs_tensor(orig, player, config,

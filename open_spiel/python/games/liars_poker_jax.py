@@ -320,7 +320,9 @@ def apply_action(
   # Compute a candidate updated hands array (safe even when out of range,
   # because JAX clamps OOB scatter indices; jnp.where selects the original
   # when chance=False).
-  updated_hands = state.hands.at[deal_player, deal_slot].set(action)
+  # Store action + 1 so dealt digits are 1..num_digits, matching the 1-indexed
+  # bid_number returned by decode_bid.  Undealt slots stay 0 (never counted).
+  updated_hands = state.hands.at[deal_player, deal_slot].set(action + 1)
   new_hands = jnp.where(chance, updated_hands, state.hands)
   new_deal_step = state.deal_step + chance.astype(jnp.int32)
 
@@ -359,8 +361,8 @@ def apply_action(
   )
   bid_count, bid_number = decode_bid(bid_id, config)
 
-  # Count matching digits across all hands (includes undealt zeros, but
-  # bid_number >= 1 so zeros are never counted).
+  # Count matching digits across all hands.  Undealt slots hold 0 and are
+  # never counted since bid_number >= 1; dealt digits are stored as 1..num_digits.
   matches = jnp.sum(state.hands == bid_number)
   bidder_wins = matches >= bid_count
 
